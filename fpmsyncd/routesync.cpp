@@ -727,6 +727,7 @@ void RouteSync::onEvpnRouteMsg(struct nlmsghdr *h, int len)
     char destipprefix[IFNAMSIZ + MAX_ADDR_SIZE + 2] = {0};
     int nlmsg_type = h->nlmsg_type;
     unsigned int vrf_index;
+    bool is_vnet_route = false;
 
     rtm = (struct rtmsg *)NLMSG_DATA(h);
 
@@ -782,10 +783,15 @@ void RouteSync::onEvpnRouteMsg(struct nlmsghdr *h, int len)
             return;
         }
         /*
-         * Now vrf device name is required to start with VRF_PREFIX,
-         * it is difficult to split vrf_name:ipv6_addr.
+         * The resolved master device name must start with either
+         * VRF_PREFIX ("Vrf...") for plain-VRF EVPN import, or
+         * VNET_PREFIX ("Vnet...") for VNET-based EVPN import.
          */
-        if (memcmp(destipprefix, VRF_PREFIX, strlen(VRF_PREFIX)))
+        if (!memcmp(destipprefix, VNET_PREFIX, strlen(VNET_PREFIX)))
+        {
+            is_vnet_route = true;
+        }
+        else if (memcmp(destipprefix, VRF_PREFIX, strlen(VRF_PREFIX)))
         {
             SWSS_LOG_ERROR("Invalid VRF name %s (ifindex %u)", destipprefix, vrf_index);
             return;
@@ -816,10 +822,18 @@ void RouteSync::onEvpnRouteMsg(struct nlmsghdr *h, int len)
      */
     if (nlmsg_type == RTM_DELROUTE)
     {
-        SWSS_LOG_INFO("RouteTable del msg: %s", destipprefix);
-        delWithWarmRestart(
-            RouteTableFieldValueTupleWrapper{std::move(destipprefix), std::string(), isNbZmqEnabled()},
-            *m_routeTable);
+        if (is_vnet_route)
+        {
+            SWSS_LOG_INFO("%s del msg: %s", APP_VNET_RT_TUNNEL_TABLE_NAME, destipprefix);
+            m_vnet_tunnelTable.del(destipprefix);
+        }
+        else
+        {
+            SWSS_LOG_INFO("RouteTable del msg: %s", destipprefix);
+            delWithWarmRestart(
+                RouteTableFieldValueTupleWrapper{std::move(destipprefix), std::string(), isNbZmqEnabled()},
+                *m_routeTable);
+        }
         return;
     }
     else if (nlmsg_type != RTM_NEWROUTE)
@@ -872,16 +886,29 @@ void RouteSync::onEvpnRouteMsg(struct nlmsghdr *h, int len)
         return;
     }
 
-    SWSS_LOG_INFO("RouteTable set EVPN msg: %s vtep:%s vni:%s mac:%s intf:%s protocol:%s",
-                  destipprefix, nexthops.c_str(), vni_list.c_str(), mac_list.c_str(), intf_list.c_str(),
-                  proto_str.c_str());
-    RouteTableFieldValueTupleWrapper fvw{std::move(destipprefix), std::move(proto_str), isNbZmqEnabled()};
-    fvw.nexthop = std::move(nexthops);
-    fvw.ifname = std::move(intf_list);
-    fvw.vni_label = std::move(vni_list);
-    fvw.router_mac = std::move(mac_list);
+    if (is_vnet_route)
+    {
+        SWSS_LOG_INFO("%s set EVPN msg: %s vtep:%s vni:%s mac:%s intf:%s protocol:%s",
+                      APP_VNET_RT_TUNNEL_TABLE_NAME, destipprefix, nexthops.c_str(),
+                      vni_list.c_str(), mac_list.c_str(), intf_list.c_str(), proto_str.c_str());
+	m_vnet_routeTable.del(destipprefix);
+        VnetTunnelTableFieldValueTupleWrapper fvw{std::move(destipprefix), isNbZmqEnabled()};
+        fvw.endpoint = std::move(nexthops);
+        setTable(fvw, m_vnet_tunnelTable);
+    }
+    else
+    {
+        SWSS_LOG_INFO("RouteTable set EVPN msg: %s vtep:%s vni:%s mac:%s intf:%s protocol:%s",
+                      destipprefix, nexthops.c_str(), vni_list.c_str(), mac_list.c_str(), intf_list.c_str(),
+                      proto_str.c_str());
+        RouteTableFieldValueTupleWrapper fvw{std::move(destipprefix), std::move(proto_str), isNbZmqEnabled()};
+        fvw.nexthop = std::move(nexthops);
+        fvw.ifname = std::move(intf_list);
+        fvw.vni_label = std::move(vni_list);
+        fvw.router_mac = std::move(mac_list);
 
-    setRouteWithWarmRestart(fvw, *m_routeTable);
+        setRouteWithWarmRestart(fvw, *m_routeTable);
+    }
     return;
 }
 
